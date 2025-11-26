@@ -57,11 +57,18 @@ func (s *Server) handleConnection(conn *tcp.TCPConn) {
 	// Set initial read deadline
 	conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 
+	// Track number of requests handled on this connection
+	requestCount := 0
+	maxRequests := 100
+
 	for {
 		request, err := protocol.ParseRequest(conn)
 		if err != nil {
 			return
 		}
+
+		// Increment request count
+		requestCount++
 
 		// Determine if connection should be kept alive
 		keepAlive := false
@@ -80,8 +87,15 @@ func (s *Server) handleConnection(conn *tcp.TCPConn) {
 		// Check if route needs streaming (for large files)
 		if s.handler.NeedsStreaming(request) {
 			// Use streaming handler (writes directly to connection)
-			err = s.handler.HandleStream(request, conn)
+			// Pass keepAlive flag to set appropriate Connection headers
+			shouldKeepAlive := keepAlive && requestCount < maxRequests
+			remainingRequests := maxRequests - requestCount
+			err = s.handler.HandleStream(request, conn, shouldKeepAlive, remainingRequests)
 			if err != nil {
+				return
+			}
+			// Close connection if not keep-alive
+			if !shouldKeepAlive {
 				return
 			}
 		} else {
@@ -90,11 +104,13 @@ func (s *Server) handleConnection(conn *tcp.TCPConn) {
 			response.Version = s.config.Version
 
 			// Set response Connection header
-			if keepAlive {
+			if keepAlive && requestCount < maxRequests {
 				response.Headers["Connection"] = "keep-alive"
-				response.Headers["Keep-Alive"] = "timeout=30, max=100"
+				remainingRequests := maxRequests - requestCount
+				response.Headers["Keep-Alive"] = fmt.Sprintf("timeout=30, max=%d", remainingRequests)
 			} else {
 				response.Headers["Connection"] = "close"
+				keepAlive = false // Force close if max reached
 			}
 
 			err = protocol.WriteResponse(conn, response)

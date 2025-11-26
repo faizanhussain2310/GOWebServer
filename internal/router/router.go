@@ -7,7 +7,7 @@ import (
 )
 
 type HandlerFunc func(*protocol.Request) *protocol.Response
-type StreamHandlerFunc func(*protocol.Request, *tcp.TCPConn) error
+type StreamHandlerFunc func(*protocol.Request, *tcp.TCPConn, bool, int) error
 
 type Router struct {
 	routes        map[string]HandlerFunc // Key: "METHOD:PATH" for exact matches
@@ -52,9 +52,9 @@ func (r *Router) NeedsStreaming(req *protocol.Request) bool {
 }
 
 // RouteStream routes request to the streaming handler for static files
-func (r *Router) RouteStream(req *protocol.Request, conn *tcp.TCPConn) error {
+func (r *Router) RouteStream(req *protocol.Request, conn *tcp.TCPConn, keepAlive bool, remainingRequests int) error {
 	if r.streamHandler != nil {
-		return r.streamHandler(req, conn)
+		return r.streamHandler(req, conn, keepAlive, remainingRequests)
 	}
 
 	// No stream handler configured - send error

@@ -89,7 +89,7 @@ func (fs *FileServer) ServeFile(req *protocol.Request) *protocol.Response {
 // ServeFileStream serves a file with intelligent streaming based on size
 // Small files (<1MB): Loaded in memory for speed
 // Large files (>1MB): Streamed to save memory
-func (fs *FileServer) ServeFileStream(req *protocol.Request, conn *tcp.TCPConn) error {
+func (fs *FileServer) ServeFileStream(req *protocol.Request, conn *tcp.TCPConn, keepAlive bool, remainingRequests int) error {
 	// Remove any query parameters from the path
 	path := strings.Split(req.Path, "?")[0]
 
@@ -98,7 +98,7 @@ func (fs *FileServer) ServeFileStream(req *protocol.Request, conn *tcp.TCPConn) 
 
 	// Prevent directory traversal outside root
 	if strings.Contains(cleanPath, "..") {
-		return fs.sendError(conn, 403, "Forbidden", req.Version)
+		return fs.sendError(conn, 403, "Forbidden", req.Version, keepAlive, remainingRequests)
 	}
 
 	// Build full file path
@@ -108,9 +108,9 @@ func (fs *FileServer) ServeFileStream(req *protocol.Request, conn *tcp.TCPConn) 
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return fs.sendError(conn, 404, "Not Found", req.Version)
+			return fs.sendError(conn, 404, "Not Found", req.Version, keepAlive, remainingRequests)
 		}
-		return fs.sendError(conn, 500, "Internal Server Error", req.Version)
+		return fs.sendError(conn, 500, "Internal Server Error", req.Version, keepAlive, remainingRequests)
 	}
 
 	// If it's a directory, try to serve index.html
@@ -120,7 +120,7 @@ func (fs *FileServer) ServeFileStream(req *protocol.Request, conn *tcp.TCPConn) 
 			filePath = indexPath
 			fileInfo = newInfo
 		} else {
-			return fs.sendError(conn, 403, "Directory listing disabled", req.Version)
+			return fs.sendError(conn, 403, "Directory listing disabled", req.Version, keepAlive, remainingRequests)
 		}
 	}
 
@@ -138,7 +138,7 @@ func (fs *FileServer) ServeFileStream(req *protocol.Request, conn *tcp.TCPConn) 
 				// If file hasn't been modified since client's cached version
 				if !modTime.After(ifModTime) {
 					// Return 304 Not Modified (no body - saves bandwidth!)
-					return fs.sendNotModified(conn, modTime, req.Version)
+					return fs.sendNotModified(conn, modTime, req.Version, keepAlive, remainingRequests)
 				}
 			}
 		}
@@ -149,19 +149,19 @@ func (fs *FileServer) ServeFileStream(req *protocol.Request, conn *tcp.TCPConn) 
 	// Decision: Small file (load in memory) or large file (stream)?
 	if fileSize <= MaxInMemorySize {
 		// Small file: Use in-memory approach (fast for small files)
-		return fs.serveSmallFile(conn, filePath, fileSize, modTime, req.Version, req)
+		return fs.serveSmallFile(conn, filePath, fileSize, modTime, req.Version, req, keepAlive, remainingRequests)
 	} else {
 		// Large file: Use streaming with Range support (memory-efficient)
-		return fs.serveLargeFile(req, conn, filePath, fileSize, modTime, req.Version)
+		return fs.serveLargeFile(req, conn, filePath, fileSize, modTime, req.Version, keepAlive, remainingRequests)
 	}
 }
 
 // serveSmallFile loads entire file in memory (fast for small files <1MB)
 // Supports gzip compression for text-based content types via CompressResponse middleware
-func (fs *FileServer) serveSmallFile(conn *tcp.TCPConn, filePath string, fileSize int64, modTime time.Time, version protocol.HTTPVersion, req *protocol.Request) error {
+func (fs *FileServer) serveSmallFile(conn *tcp.TCPConn, filePath string, fileSize int64, modTime time.Time, version protocol.HTTPVersion, req *protocol.Request, keepAlive bool, remainingRequests int) error {
 	content, err := os.ReadFile(filePath)
 	if err != nil {
-		return fs.sendError(conn, 500, "Error reading file", version)
+		return fs.sendError(conn, 500, "Error reading file", version, keepAlive, remainingRequests)
 	}
 
 	contentType := getContentType(filePath)
@@ -174,6 +174,14 @@ func (fs *FileServer) serveSmallFile(conn *tcp.TCPConn, filePath string, fileSiz
 	resp.Headers["Cache-Control"] = "public, max-age=3600"
 	resp.Headers["Date"] = time.Now().UTC().Format(time.RFC1123)
 	resp.Headers["Server"] = "GoWebServer/1.0"
+
+	// Set Connection headers for keep-alive
+	if keepAlive {
+		resp.Headers["Connection"] = "keep-alive"
+		resp.Headers["Keep-Alive"] = fmt.Sprintf("timeout=30, max=%d", remainingRequests)
+	} else {
+		resp.Headers["Connection"] = "close"
+	}
 
 	// Apply gzip compression using middleware (handles all compression logic)
 	CompressResponse(resp, req)
@@ -192,11 +200,11 @@ func (fs *FileServer) serveSmallFile(conn *tcp.TCPConn, filePath string, fileSiz
 // serveLargeFile streams file directly to connection with Range request support
 // Supports partial content delivery (206) for video/audio seeking and resume downloads
 // Works for ALL file types, not just video/audio
-func (fs *FileServer) serveLargeFile(req *protocol.Request, conn *tcp.TCPConn, filePath string, fileSize int64, modTime time.Time, version protocol.HTTPVersion) error {
+func (fs *FileServer) serveLargeFile(req *protocol.Request, conn *tcp.TCPConn, filePath string, fileSize int64, modTime time.Time, version protocol.HTTPVersion, keepAlive bool, remainingRequests int) error {
 	// Open file (doesn't load into memory!)
 	file, err := os.Open(filePath)
 	if err != nil {
-		return fs.sendError(conn, 500, "Error opening file", version)
+		return fs.sendError(conn, 500, "Error opening file", version, keepAlive, remainingRequests)
 	}
 	defer file.Close()
 
@@ -204,7 +212,7 @@ func (fs *FileServer) serveLargeFile(req *protocol.Request, conn *tcp.TCPConn, f
 	rangeHeader := req.Headers["Range"]
 	if rangeHeader == "" {
 		// No Range header - send full file with Accept-Ranges header
-		return fs.sendFullFile(file, filePath, fileSize, modTime, version, conn)
+		return fs.sendFullFile(file, filePath, fileSize, modTime, version, conn, keepAlive, remainingRequests)
 	}
 
 	// Parse Range header (e.g., "bytes=0-1023")
@@ -215,6 +223,14 @@ func (fs *FileServer) serveLargeFile(req *protocol.Request, conn *tcp.TCPConn, f
 		resp.Headers["Content-Range"] = fmt.Sprintf("bytes */%d", fileSize)
 		resp.Headers["Date"] = time.Now().UTC().Format(time.RFC1123)
 		resp.Headers["Server"] = "GoWebServer/1.0"
+
+		// Set Connection headers
+		if keepAlive {
+			resp.Headers["Connection"] = "keep-alive"
+			resp.Headers["Keep-Alive"] = fmt.Sprintf("timeout=30, max=%d", remainingRequests)
+		} else {
+			resp.Headers["Connection"] = "close"
+		}
 
 		headersStr := fmt.Sprintf("%s %d %s\r\n", resp.Version, resp.StatusCode, resp.Status)
 		for key, value := range resp.Headers {
@@ -229,7 +245,7 @@ func (fs *FileServer) serveLargeFile(req *protocol.Request, conn *tcp.TCPConn, f
 	}
 
 	// Send requested range (206 Partial Content)
-	return fs.sendRangeFile(file, start, end, filePath, fileSize, modTime, version, conn)
+	return fs.sendRangeFile(file, start, end, filePath, fileSize, modTime, version, conn, keepAlive, remainingRequests)
 }
 
 // parseRangeHeader parses HTTP Range header (e.g., "bytes=0-1023")
@@ -275,7 +291,7 @@ func parseRangeHeader(rangeHeader string, fileSize int64) (int64, int64, error) 
 }
 
 // sendFullFile sends the complete file with Accept-Ranges header
-func (fs *FileServer) sendFullFile(file *os.File, filePath string, fileSize int64, modTime time.Time, version protocol.HTTPVersion, conn *tcp.TCPConn) error {
+func (fs *FileServer) sendFullFile(file *os.File, filePath string, fileSize int64, modTime time.Time, version protocol.HTTPVersion, conn *tcp.TCPConn, keepAlive bool, remainingRequests int) error {
 	resp := protocol.NewResponse(200, "OK", version, "")
 
 	// Set headers
@@ -286,6 +302,14 @@ func (fs *FileServer) sendFullFile(file *os.File, filePath string, fileSize int6
 	resp.Headers["Cache-Control"] = "public, max-age=3600"
 	resp.Headers["Date"] = time.Now().UTC().Format(time.RFC1123)
 	resp.Headers["Server"] = "GoWebServer/1.0"
+
+	// Set Connection headers for keep-alive
+	if keepAlive {
+		resp.Headers["Connection"] = "keep-alive"
+		resp.Headers["Keep-Alive"] = fmt.Sprintf("timeout=30, max=%d", remainingRequests)
+	} else {
+		resp.Headers["Connection"] = "close"
+	}
 
 	// Build and send headers
 	headersStr := fmt.Sprintf("%s %d %s\r\n", resp.Version, resp.StatusCode, resp.Status)
@@ -305,7 +329,7 @@ func (fs *FileServer) sendFullFile(file *os.File, filePath string, fileSize int6
 
 // sendRangeFile sends a partial file content (206 Partial Content)
 // Used for video seeking, audio playback, and resume downloads
-func (fs *FileServer) sendRangeFile(file *os.File, start, end int64, filePath string, fileSize int64, modTime time.Time, version protocol.HTTPVersion, conn *tcp.TCPConn) error {
+func (fs *FileServer) sendRangeFile(file *os.File, start, end int64, filePath string, fileSize int64, modTime time.Time, version protocol.HTTPVersion, conn *tcp.TCPConn, keepAlive bool, remainingRequests int) error {
 	// Seek to start position
 	if _, err := file.Seek(start, 0); err != nil {
 		return err
@@ -326,6 +350,14 @@ func (fs *FileServer) sendRangeFile(file *os.File, start, end int64, filePath st
 	resp.Headers["Date"] = time.Now().UTC().Format(time.RFC1123)
 	resp.Headers["Server"] = "GoWebServer/1.0"
 
+	// Set Connection headers for keep-alive
+	if keepAlive {
+		resp.Headers["Connection"] = "keep-alive"
+		resp.Headers["Keep-Alive"] = fmt.Sprintf("timeout=30, max=%d", remainingRequests)
+	} else {
+		resp.Headers["Connection"] = "close"
+	}
+
 	// Build and send headers
 	headersStr := fmt.Sprintf("%s %d %s\r\n", resp.Version, resp.StatusCode, resp.Status)
 	for key, value := range resp.Headers {
@@ -344,7 +376,7 @@ func (fs *FileServer) sendRangeFile(file *os.File, start, end int64, filePath st
 }
 
 // sendError sends an error response
-func (fs *FileServer) sendError(conn *tcp.TCPConn, code int, status string, version protocol.HTTPVersion) error {
+func (fs *FileServer) sendError(conn *tcp.TCPConn, code int, status string, version protocol.HTTPVersion, keepAlive bool, remainingRequests int) error {
 	body := fmt.Sprintf("%d - %s", code, status)
 
 	// Create response object
@@ -355,6 +387,14 @@ func (fs *FileServer) sendError(conn *tcp.TCPConn, code int, status string, vers
 	resp.Headers["Content-Length"] = fmt.Sprintf("%d", len(body))
 	resp.Headers["Date"] = time.Now().UTC().Format(time.RFC1123)
 	resp.Headers["Server"] = "GoWebServer/1.0"
+
+	// Set Connection headers for keep-alive
+	if keepAlive {
+		resp.Headers["Connection"] = "keep-alive"
+		resp.Headers["Keep-Alive"] = fmt.Sprintf("timeout=30, max=%d", remainingRequests)
+	} else {
+		resp.Headers["Connection"] = "close"
+	}
 
 	// Convert response object to string and send
 	responseStr := fmt.Sprintf("%s %d %s\r\n", resp.Version, resp.StatusCode, resp.Status)
@@ -368,7 +408,7 @@ func (fs *FileServer) sendError(conn *tcp.TCPConn, code int, status string, vers
 }
 
 // sendNotModified sends a 304 Not Modified response (no body)
-func (fs *FileServer) sendNotModified(conn *tcp.TCPConn, modTime time.Time, version protocol.HTTPVersion) error {
+func (fs *FileServer) sendNotModified(conn *tcp.TCPConn, modTime time.Time, version protocol.HTTPVersion, keepAlive bool, remainingRequests int) error {
 	resp := protocol.NewResponse(304, "Not Modified", version, "")
 
 	// Set headers (no Content-Length or Content-Type for 304)
@@ -376,6 +416,14 @@ func (fs *FileServer) sendNotModified(conn *tcp.TCPConn, modTime time.Time, vers
 	resp.Headers["Cache-Control"] = "public, max-age=3600"
 	resp.Headers["Date"] = time.Now().UTC().Format(time.RFC1123)
 	resp.Headers["Server"] = "GoWebServer/1.0"
+
+	// Set Connection headers for keep-alive
+	if keepAlive {
+		resp.Headers["Connection"] = "keep-alive"
+		resp.Headers["Keep-Alive"] = fmt.Sprintf("timeout=30, max=%d", remainingRequests)
+	} else {
+		resp.Headers["Connection"] = "close"
+	}
 
 	// Build and send headers (no body!)
 	headersStr := fmt.Sprintf("%s %d %s\r\n", resp.Version, resp.StatusCode, resp.Status)
@@ -434,9 +482,9 @@ func HandleStaticFile(rootDir string) func(*protocol.Request) *protocol.Response
 
 // HandleStaticFileStream creates a streaming handler function for serving static files
 // Uses intelligent size-based routing: small files (<1MB) loaded in memory, large files (>1MB) streamed
-func HandleStaticFileStream(rootDir string) func(*protocol.Request, *tcp.TCPConn) error {
+func HandleStaticFileStream(rootDir string) func(*protocol.Request, *tcp.TCPConn, bool, int) error {
 	fs := NewFileServer(rootDir)
-	return func(req *protocol.Request, conn *tcp.TCPConn) error {
-		return fs.ServeFileStream(req, conn)
+	return func(req *protocol.Request, conn *tcp.TCPConn, keepAlive bool, remainingRequests int) error {
+		return fs.ServeFileStream(req, conn, keepAlive, remainingRequests)
 	}
 }

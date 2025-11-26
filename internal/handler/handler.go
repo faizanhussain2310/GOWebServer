@@ -20,6 +20,7 @@ func NewHTTPHandler() *HTTPHandler {
 	r.RegisterRoute("POST", "/echo", handleEcho)
 	r.RegisterRoute("GET", "/api/users", handleGetUsers)
 	r.RegisterRoute("GET", "/version", handleVersion)
+	r.RegisterRoute("GET", "/favicon.ico", handleFavicon) // Root level favicon
 
 	// Set streaming handler for static files (GET /static/*)
 	// Automatically uses in-memory for small files (<1MB) and streaming for large files (>1MB)
@@ -38,8 +39,8 @@ func (h *HTTPHandler) NeedsStreaming(req *protocol.Request) bool {
 	return h.router.NeedsStreaming(req)
 }
 
-func (h *HTTPHandler) HandleStream(req *protocol.Request, conn *tcp.TCPConn) error {
-	return h.router.RouteStream(req, conn)
+func (h *HTTPHandler) HandleStream(req *protocol.Request, conn *tcp.TCPConn, keepAlive bool, remainingRequests int) error {
+	return h.router.RouteStream(req, conn, keepAlive, remainingRequests)
 }
 
 func handleHome(req *protocol.Request) *protocol.Response {
@@ -99,6 +100,20 @@ func handleVersion(req *protocol.Request) *protocol.Response {
 
 	// Apply gzip compression if beneficial
 	CompressResponse(resp, req)
+
+	return resp
+}
+
+func handleFavicon(req *protocol.Request) *protocol.Response {
+	// Redirect to static favicon
+	content, err := os.ReadFile("public/static/favicon.ico")
+	if err != nil {
+		return protocol.NewResponse(404, "Not Found", req.Version, "Favicon not found")
+	}
+
+	resp := protocol.NewResponse(200, "OK", req.Version, string(content))
+	resp.Headers["Content-Type"] = "image/x-icon"
+	resp.Headers["Cache-Control"] = "public, max-age=86400" // Cache for 24 hours
 
 	return resp
 }
